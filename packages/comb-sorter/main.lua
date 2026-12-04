@@ -7,7 +7,8 @@
 
   The monitor shows how many combs of each type arrive per hour, for the 5
   types that arrived most recently. Tap CONFIG on it to choose, per type,
-  whether it gets centrifuged. New types are centrifuged until you change them.
+  whether it gets centrifuged, or tap x to take a type off the list (it comes
+  back if that comb arrives again). New types are centrifuged until you change them.
 
   Needs:  an input and an output inventory, a Productive Bees centrifuge and an
           Advanced Monitor (1x2 blocks or bigger), all next to the computer or on
@@ -81,6 +82,7 @@ local lastTurn = {}     -- key -> when it last went into the centrifuge
 local refused = {}      -- key -> true when the centrifuge would not take it
 local status = { problems = {}, waiting = 0 }
 local view, lastTouch = "main", 0
+local confirmRemove = nil -- comb type whose x was just tapped in the CONFIG menu
 local lastSave, unsaved = now(), false
 
 local function save(force)
@@ -491,6 +493,16 @@ local function toggle(key)
   save(true)
 end
 
+-- Off the monitor (it comes back if that comb arrives again). Its Centrifuge /
+-- Direct choice is kept for that case.
+local function remove(key)
+  for i, k in ipairs(shown) do
+    if k == key then table.remove(shown, i) break end
+  end
+  log("Removed " .. types[key].label .. " from the list")
+  save(true)
+end
+
 local function drawMenu()
   local w, h = monW, monH
   local narrow = w < 26
@@ -501,24 +513,28 @@ local function drawMenu()
   end
   for _, key in ipairs(shown) do
     local on = types[key].centrifuge
-    local label = on and "Centrifuge" or "Direct"
-    local bg = on and COLOURS.centrifuge or COLOURS.direct
-    local function flip() toggle(key) end
+    local label, fg, bg = on and "Centrifuge" or "Direct", colours.black, on and COLOURS.centrifuge or COLOURS.direct
+    local action = function() toggle(key) end
+    -- Tapping x turns the switch into a red "Remove?" button; any other tap cancels.
+    if confirmRemove == key then
+      label, fg, bg, action = "Remove?", colours.white, COLOURS.problem, function() remove(key) end
+    end
+    local function ask() confirmRemove = key end
     if narrow then
-      ui.text(buffer, 2, y, ui.fit(types[key].label, w - 2), COLOURS.text, COLOURS.bg)
-      button(2, y + 1, w - 1, y + 1, label, colours.black, bg, flip)
-      hits[#hits + 1] = { x1 = 1, y1 = y, x2 = w, y2 = y, action = flip }
+      ui.text(buffer, 2, y, ui.fit(types[key].label, w - 5), COLOURS.text, COLOURS.bg)
+      button(w - 2, y, w, y, "x", colours.white, COLOURS.problem, ask)
+      button(2, y + 1, w - 1, y + 1, label, fg, bg, action)
       y = y + 3
     else
-      ui.text(buffer, 2, y, ui.fit(types[key].label, w - 16), COLOURS.text, COLOURS.bg)
-      button(w - 12, y, w - 1, y, label, colours.black, bg, flip)
-      hits[#hits + 1] = { x1 = 1, y1 = y, x2 = w - 13, y2 = y, action = flip }
+      ui.text(buffer, 2, y, ui.fit(types[key].label, w - 20), COLOURS.text, COLOURS.bg)
+      button(w - 16, y, w - 5, y, label, fg, bg, action)
+      button(w - 3, y, w - 1, y, "x", colours.white, COLOURS.problem, ask)
       y = y + 2
     end
   end
   local buttonTop = h >= 24 and h - 3 or h - 2
-  if y < buttonTop - 1 then
-    ui.center(buffer, buttonTop - 2, ui.fit("Tap to switch", w), COLOURS.faint, COLOURS.bg)
+  if y < buttonTop - 1 and #shown > 0 then
+    ui.center(buffer, buttonTop - 2, ui.fit("Tap x to remove", w), COLOURS.faint, COLOURS.bg)
   end
   local bw = narrow and w - 2 or math.min(w - 2, 14)
   local bx = math.floor((w - bw) / 2) + 1
@@ -539,6 +555,7 @@ end
 
 local function onTouch(x, y)
   lastTouch = now()
+  confirmRemove = nil -- the "Remove?" button only lasts until the next tap
   for _, hit in ipairs(hits) do
     if x >= hit.x1 and x <= hit.x2 and y >= hit.y1 and y <= hit.y2 then
       hit.action()
@@ -647,7 +664,7 @@ local function worker()
       end
     end
     lastError = not ok and err or nil
-    if view == "menu" and now() - lastTouch > MENU_TIMEOUT then view = "main" end
+    if view == "menu" and now() - lastTouch > MENU_TIMEOUT then view, confirmRemove = "main", nil end
     draw()
     sleep(INTERVAL)
   end
