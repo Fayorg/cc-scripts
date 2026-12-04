@@ -49,14 +49,37 @@ immediately (no 5-minute cache).
 install.lua                first-time setup (fetched with wget run)
 packages/
   ccpkg/                   the package manager
+  crypto-board/            live crypto prices on a monitor, tap a coin for its live page
   lib-ui/                  shared drawing helpers (a library)
   demo-dashboard/          example app: ME storage on a monitor
     manifest.lua
     main.lua
     emu/                   emulator scenarios (never installed in-game)
+export.lua                 sends a computer's files out of the game (see below)
 tools/emu/                 emulator harness and renderer
+tools/import.mjs           unpacks those exports on the Mac
 emu                        emulator command
 ```
+
+### Bringing scripts in from the game
+
+On each computer whose scripts should move into the repo, paste:
+
+```
+wget run https://raw.githubusercontent.com/Fayorg/cc-scripts/main/export.lua
+```
+
+It changes nothing on the computer. It uploads its files (except `rom`, floppy disks and
+anything ccpkg installed) plus a list of what's attached, such as monitor sizes and
+peripheral types and methods, as an unlisted paste that is deleted after a week. Then it
+prints a code. On the Mac:
+
+```sh
+node tools/import.mjs <code> [more codes...]
+```
+
+Each computer lands in `imports/<id>-<label>/` (git-ignored) with its `files/`, a
+`computer.json`, and a draft emulator `scenario.lua` with the monitors already sized.
 
 ### Adding a package
 
@@ -74,7 +97,8 @@ Create `packages/<name>/manifest.lua`, a single Lua table:
 
 - Read settings with `settings.get("my-app.side")`. Change them in-game with
   `set my-app.side left`. Keep anything that differs between computers in settings,
-  not in the code.
+  not in the code. To give them descriptions that `set` shows, define them in the
+  program with `settings.define` instead, as `crypto-board` does.
 - `require("ui")` loads `ui.lua` from any library listed in `depends`. A package can
   also require its own files, e.g. `require("render")` for `render.lua` next to `main.lua`.
 - Commands must be unique across packages.
@@ -133,9 +157,19 @@ return {
     { at = 1, "monitor_touch", "top", 10, 5 },
   },
 
+  -- Fake web APIs: Lua pattern -> body (a table is sent as JSON), or a function
+  -- returning body, status. With `http` set, any other URL fails (no real network).
+  http = {
+    ["api%.example%.com/prices"] = { btc = 97250 },
+    ["api%.example%.com/limited"] = function(url) return "slow down", 429 end,
+  },
+  websockets = false,      -- hide http.websocket, e.g. to test a polling fallback
+
   setup = function() end,  -- optional: runs before the program (e.g. write files)
 }
 ```
+
+Leave `http` out to use the real internet (CraftOS-PC has HTTP on, like the server).
 
 A scenario can build on another: `local s = EMU.load("default") s.events = {...} return s`.
 
