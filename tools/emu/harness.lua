@@ -349,6 +349,73 @@ end
 -- Running the program
 ---------------------------------------------------------------------------
 
+-- HTTP: scenario.http answers matching URLs, `websockets = false` hides them.
+local STATUS_TEXT = {
+  [400] = "Bad Request", [401] = "Unauthorized", [403] = "Forbidden", [404] = "Not Found",
+  [429] = "Too Many Requests", [500] = "Internal Server Error", [503] = "Service Unavailable",
+}
+
+-- An object that behaves like the handle http.get returns.
+local function fakeResponse(body, status, headers)
+  local pos = 1
+  local response = {}
+  function response.readAll()
+    local rest = body:sub(pos)
+    pos = #body + 1
+    return rest
+  end
+  function response.readLine(withTrailing)
+    if pos > #body then return nil end
+    local nl = body:find("\n", pos, true)
+    local line = body:sub(pos, nl and (withTrailing and nl or nl - 1) or #body)
+    pos = nl and nl + 1 or #body + 1
+    return line
+  end
+  function response.read(count)
+    if pos > #body then return nil end
+    local chunk = body:sub(pos, pos + (count or 1) - 1)
+    pos = pos + #chunk
+    return chunk
+  end
+  function response.close() end
+  function response.getResponseCode() return status end
+  function response.getResponseHeaders() return headers or {} end
+  return response
+end
+
+local function installHttp(scenario)
+  if not http then return end
+  if scenario.websockets == false then
+    http.websocket, http.websocketAsync = nil, nil
+  end
+  local routes = scenario.http
+  if not routes then return end
+
+  local function answer(url, requestBody)
+    for pattern, reply in pairs(routes) do
+      if url:find(pattern) then
+        local body, status, headers = reply, 200, nil
+        if type(reply) == "function" then body, status, headers = reply(url, requestBody) end
+        status = status or 200
+        if type(body) == "table" then body = textutils.serializeJSON(body) end
+        local response = fakeResponse(tostring(body or ""), status, headers)
+        if status >= 400 then return nil, STATUS_TEXT[status] or ("HTTP " .. status), response end
+        return response
+      end
+    end
+    return nil, "Not mocked by the scenario: " .. url
+  end
+
+  http.get = function(url)
+    if type(url) == "table" then url = url.url end
+    return answer(url)
+  end
+  http.post = function(url, body)
+    if type(url) == "table" then url, body = url.url, url.body end
+    return answer(url, body)
+  end
+end
+
 local function pickEntry(manifest, scenario)
   if scenario.run then return scenario.run end
   local names = {}
@@ -439,6 +506,7 @@ local function main()
   term.native = function() return screen end
 
   local monitors = installPeripherals(scenario)
+  installHttp(scenario)
 
   for key, value in pairs(manifest.settings or {}) do settings.define(key, { default = value }) end
   for key, value in pairs(scenario.settings or {}) do settings.set(key, value) end
