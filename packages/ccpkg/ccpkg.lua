@@ -150,7 +150,10 @@ local function rawUrl(commit, path)
 end
 
 local function latestCommit()
-  local sha = api("/commits/" .. branch(), "application/vnd.github.sha"):match("^%s*(%x+)")
+  -- GitHub lets shared caches keep this answer for 60s; a unique URL skips them,
+  -- so a push is seen right away.
+  local path = ("/commits/%s?t=%d"):format(branch(), os.epoch("utc"))
+  local sha = api(path, "application/vnd.github.sha"):match("^%s*(%x+)")
   if not sha or #sha ~= 40 then error("Unexpected answer from GitHub when asking for the latest commit.", 0) end
   return sha
 end
