@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+  "runtime.version": "Lua 5.2",
+  "workspace.ignoreDir": [".emu"],
+  "diagnostics.globals": [
+    "_HOST", "_CC_DEFAULT_SETTINGS", "bit32", "colors", "colours", "commands", "disk", "fs", "gps",
+    "help", "http", "keys", "multishell", "paintutils", "parallel", "peripheral", "pocket",
+    "printError", "read", "rednet", "redstone", "rs", "settings", "shell", "sleep", "term",
+    "textutils", "turtle", "vector", "window", "write", "periphemu", "EMU"
+  ]
+}

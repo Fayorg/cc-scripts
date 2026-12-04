@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Emulate this repo's ComputerCraft programs in CraftOS-PC.
+#
+#   ./emu setup                          install CraftOS-PC and the CC font (once)
+#   ./emu list                           packages and their scenarios
+#   ./emu run  <package> [scenario]      open in a window (click monitors, type, Ctrl+T)
+#   ./emu snap <package> [scenario]      run headless, save a PNG + text dump of every screen
+#        [-t SECONDS] [--scale N]
+#   ./emu snap --all                     snapshot every scenario; fails if any program crashed
+#   ./emu computer [name] [--reset]      a blank computer with internet, to try the real install
+#
+# Scenarios live in packages/<package>/emu/<scenario>.lua (default: "default").
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EMU_DIR="$ROOT/.emu"
+CACHE="$EMU_DIR/cache"
+FONT="$CACHE/term_font.png"
+HARNESS="$ROOT/tools/emu/harness.lua"
+RENDER="$ROOT/tools/emu/render.mjs"
+
+CRAFTOS_VERSION="v2.8.3" # bundles CC:Tweaked 1.112
+CRAFTOS_DMG_SHA256="13780d846d4acc5dbd5141929dc9a27a3056ca64f5e9d41be9f336231d29ddd2"
+# CC's terminal font, downloaded from CC:Tweaked (not committed: it is under the CCPL).
+FONT_URL="https://raw.githubusercontent.com/cc-tweaked/CC-Tweaked/886305a94f5c0343878d59a0d72428036b5fded6/projects/core/src/main/resources/assets/computercraft/textures/gui/term_font.png"
+FONT_SHA256="00b7505aa0ac2f4492a9e5ec9aba896e7289e5f574e8ef0860ccaa7c544dd91b"
+SNAP_TIMEOUT=120 # seconds before a hung emulator is killed
+
+die() { echo "emu: $*" >&2; exit 1; }
+sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+find_craftos() {
+  local candidate
+  for candidate in "${CRAFTOS:-}" \
+    "/Applications/CraftOS-PC.app/Contents/MacOS/craftos" \
+    "$HOME/Applications/CraftOS-PC.app/Contents/MacOS/craftos" \
+    "$(command -v craftos 2>/dev/null || true)"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then echo "$candidate"; return 0; fi
+  done
+  return 1
+}
+
+install_craftos() {
+  [[ "$(uname)" == Darwin ]] || die "auto-install is macOS only. Install CraftOS-PC from https://www.craftos-pc.cc and set CRAFTOS=/path/to/craftos"
+  local tmp="$EMU_DIR/tmp/install"
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  echo "Downloading CraftOS-PC $CRAFTOS_VERSION..."
+  curl -fL --progress-bar -o "$tmp/CraftOS-PC.dmg" \
+    "https://github.com/MCJack123/craftos2/releases/download/$CRAFTOS_VERSION/CraftOS-PC.dmg"
+  [[ "$(sha256 "$tmp/CraftOS-PC.dmg")" == "$CRAFTOS_DMG_SHA256" ]] || die "checksum mismatch for CraftOS-PC.dmg"
+  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$tmp/mnt" "$tmp/CraftOS-PC.dmg"
+  local dest="/Applications"
+  if [[ ! -w "$dest" ]]; then dest="$HOME/Applications"; mkdir -p "$dest"; fi
+  ditto "$tmp/mnt/CraftOS-PC.app" "$dest/CraftOS-PC.app" || { hdiutil detach -quiet "$tmp/mnt"; die "could not copy CraftOS-PC.app to $dest"; }
+  hdiutil detach -quiet "$tmp/mnt"
+  rm -rf "$tmp"
+  echo "Installed CraftOS-PC to $dest/CraftOS-PC.app"
+}
+
+install_font() {
+  mkdir -p "$CACHE"
+  curl -fsSL -o "$FONT.part" "$FONT_URL" || die "could not download the CC font"
+  [[ "$(sha256 "$FONT.part")" == "$FONT_SHA256" ]] || { rm -f "$FONT.part"; die "checksum mismatch for term_font.png"; }
+  mv "$FONT.part" "$FONT"
+}
+
+craftos() { find_craftos || die "CraftOS-PC not found. Run: ./emu setup"; }
+
+check_name() { [[ "$2" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid $1 name: '$2'"; }
+
+check_target() { # <package> <scenario>
+  check_name package "$1"
+  check_name scenario "$2"
+  [[ -f "$ROOT/packages/$1/manifest.lua" ]] || die "no package '$1' (expected packages/$1/manifest.lua)"
+  if [[ "$2" != default && ! -f "$ROOT/packages/$1/emu/$2.lua" ]]; then
+    die "no scenario '$2' for $1. Available: $(scenarios "$1" | tr '\n' ' ')"
+  fi
+}
+
+scenarios() { # <package>
+  local f found=0
+  for f in "$ROOT/packages/$1/emu/"*.lua; do
+    [[ -e "$f" ]] || continue
+    basename "$f" .lua
+    found=1
+  done
+  [[ $found == 1 ]] || echo default
+}
+
+# Fresh, throwaway CraftOS-PC data folder (config + computer files) for one run.
+data_dir() { # <name>
+  local dir="$EMU_DIR/computers/$1"
+  rm -rf "$dir" && mkdir -p "$dir/config"
+  printf '{ "checkUpdates": false, "showMountPrompt": false }\n' > "$dir/config/global.json"
+  echo "$dir"
+}
+
+cmd_setup() {
+  if find_craftos >/dev/null; then echo "CraftOS-PC: $(find_craftos)"; else install_craftos; fi
+  if [[ -f "$FONT" ]]; then echo "Font: $FONT"; else install_font && echo "Font: $FONT"; fi
+  command -v node >/dev/null || echo "Note: snapshots need Node.js (brew install node)."
+  echo "Ready. Try: ./emu snap demo-dashboard"
+}
+
+cmd_list() {
+  local dir name desc
+  for dir in "$ROOT"/packages/*/; do
+    name="$(basename "$dir")"
+    desc="$(grep -m1 -E '^\s*description\s*=' "$dir/manifest.lua" 2>/dev/null | sed -E 's/^[^"]*"(.*)",?\s*$/\1/')"
+    printf '%-22s %s\n' "$name" "$desc"
+    printf '%-22s scenarios: %s\n' "" "$(scenarios "$name" | tr '\n' ' ')"
+  done
+}
+
+cmd_run() {
+  [[ $# -ge 1 ]] || die "usage: ./emu run <package> [scenario]"
+  local pkg="$1" scenario="${2:-default}" bin data
+  check_target "$pkg" "$scenario"
+  bin="$(craftos)"
+  data="$(data_dir "run-$pkg-$scenario")"
+  echo "Opening $pkg ($scenario). In the window: click monitors to touch them, hold Ctrl+T to stop,"
+  echo "then R reruns with your latest edits. Close the window when done."
+  "$bin" -d "$data" --mount-ro "repo=$ROOT" --script "$HARNESS" --args "run $pkg $scenario"
+}
+
+snap_one() { # <package> <scenario> <seconds|""> <scale>
+  local pkg="$1" scenario="$2" seconds="$3" scale="$4" bin data out code
+  check_target "$pkg" "$scenario"
+  bin="$(craftos)"
+  [[ -f "$FONT" ]] || install_font
+  command -v node >/dev/null || die "snapshots need Node.js (brew install node)"
+  out="$EMU_DIR/out/$pkg/$scenario"
+  rm -rf "$out" && mkdir -p "$out"
+  data="$(data_dir "snap-$pkg-$scenario")"
+
+  set +e
+  perl -e 'alarm shift; exec @ARGV' "$SNAP_TIMEOUT" \
+    "$bin" --headless -d "$data" --mount-ro "repo=$ROOT" --mount-rw "out=$out" \
+    --script "$HARNESS" --args "snap $pkg $scenario $seconds" >"$out/craftos.log" 2>&1
+  code=$?
+  set -e
+
+  if [[ -f "$out/harness-error.txt" ]]; then
+    echo "✗ $pkg/$scenario: emulator setup failed:" >&2
+    sed 's/^/    /' "$out/harness-error.txt" >&2
+    return 2
+  fi
+  if [[ ! -f "$out/screens.json" ]]; then
+    [[ $code == 142 ]] && echo "✗ $pkg/$scenario: timed out after ${SNAP_TIMEOUT}s" >&2 \
+      || echo "✗ $pkg/$scenario: no capture (exit $code), see $out/craftos.log" >&2
+    return 2
+  fi
+  node "$RENDER" "$out/screens.json" "$FONT" --scale "$scale"
+  if [[ $code == 1 ]]; then
+    echo "✗ $pkg/$scenario crashed: $(sed -n 2p "$out/screens.txt" | sed 's/^ERROR: //')"
+  else
+    echo "✓ $pkg/$scenario"
+  fi
+  echo "    $out/snapshot.png"
+  echo "    $out/screens.txt"
+  return $code
+}
+
+cmd_snap() {
+  local positional=() seconds="" scale=2 all=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -t|--time) seconds="${2:?}"; shift 2 ;;
+      --scale) scale="${2:?}"; shift 2 ;;
+      --all) all=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  [[ -z "$seconds" || "$seconds" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "-t needs a number of seconds"
+  [[ "$scale" =~ ^[1-9]$ ]] || die "--scale must be 1-9"
+
+  if [[ $all == 1 ]]; then
+    local dir pkg scenario failed=0
+    for dir in "$ROOT"/packages/*/; do
+      pkg="$(basename "$dir")"
+      [[ -d "$dir/emu" ]] || continue
+      while read -r scenario; do
+        snap_one "$pkg" "$scenario" "$seconds" "$scale" || failed=1
+      done < <(scenarios "$pkg")
+    done
+    return $failed
+  fi
+
+  [[ ${#positional[@]} -ge 1 ]] || die "usage: ./emu snap <package> [scenario] [-t SECONDS] [--scale N]"
+  snap_one "${positional[0]}" "${positional[1]:-default}" "$seconds" "$scale"
+}
+
+# A persistent, empty emulated computer (nothing mounted), like a fresh one in-game.
+cmd_computer() {
+  local name="sandbox" reset=0 bin dir
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --reset) reset=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  check_name computer "$name"
+  bin="$(craftos)"
+  dir="$EMU_DIR/computers/sandbox-$name"
+  [[ $reset == 1 ]] && rm -rf "$dir"
+  if [[ ! -f "$dir/config/global.json" ]]; then
+    mkdir -p "$dir/config"
+    printf '{ "checkUpdates": false, "showMountPrompt": false }\n' > "$dir/config/global.json"
+  fi
+  echo "Opening computer '$name' (files kept in .emu/computers/sandbox-$name; --reset wipes it)."
+  echo "Paste with Cmd+V (or Ctrl+V). Add a monitor in its shell with: attach top monitor"
+  echo "  wget run https://raw.githubusercontent.com/Fayorg/cc-scripts/main/install.lua"
+  "$bin" -d "$dir"
+}
+
+case "${1:-}" in
+  setup) shift; cmd_setup "$@" ;;
+  list) shift; cmd_list "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  snap) shift; cmd_snap "$@" ;;
+  computer) shift; cmd_computer "$@" ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
