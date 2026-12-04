@@ -535,10 +535,11 @@ function commands.autoupdate(words) setFlag("ccpkg.autoupdate", "autoupdate", wo
 
 function commands.branch(words)
   if not words[1] then print("Branch: " .. branch()) return end
+  local previous = branch()
   settings.set("ccpkg.branch", words[1])
   local ok, err = pcall(latestCommit)
   if not ok then
-    settings.unset("ccpkg.branch")
+    settings.set("ccpkg.branch", previous)
     error(err, 0)
   end
   settings.save()
