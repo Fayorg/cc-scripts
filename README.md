@@ -49,6 +49,7 @@ immediately (no 5-minute cache).
 install.lua                first-time setup (fetched with wget run)
 packages/
   ccpkg/                   the package manager
+  comb-sorter/             Productive Bees combs: rates per hour, centrifuge or straight to output
   crypto-board/            live crypto prices on a monitor, tap a coin for its live page
   lib-ui/                  shared drawing helpers (a library)
   demo-dashboard/          example app: ME storage on a monitor
