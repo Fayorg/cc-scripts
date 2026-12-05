@@ -7,19 +7,26 @@
   It uploads one unlisted paste to pastebin.com (deleted after a week) and prints
   its code. On the Mac: node tools/import.mjs <code>
 
+  Attached inventories are exported with what's in them. An Advanced Peripherals
+  Block Reader adds the full NBT of the block it faces, which is the only way to see
+  item data CC hides, such as the stats of bees in Productive Bees cages.
+
   Options: --file <path>   write the export to a file instead of uploading
            --expire <time> pastebin expiry: 10M, 1H, 1D, 1W (default), 2W
+           --no-contents   leave out what's inside inventories and blocks
 ]]
 
 local MAX_FILE = 200 * 1024
 local MAX_TOTAL = 480 * 1024 -- pastebin's guest limit is 512 KB
+local MAX_DETAILED_SLOTS = 256 -- getItemDetail calls per inventory; the rest get list() data only
 local PASTEBIN_KEY = "0ec2eb25b6166c0c27a394ae118ad829" -- the key CC's own `pastebin` program uses
 
 local args = { ... }
-local outFile, expire = nil, "1W"
+local outFile, expire, withContents = nil, "1W", true
 for i = 1, #args do
   if args[i] == "--file" then outFile = args[i + 1] end
   if args[i] == "--expire" then expire = args[i + 1] end
+  if args[i] == "--no-contents" then withContents = false end
 end
 
 -- Things ccpkg manages come from the repo already.
@@ -58,13 +65,70 @@ local function walk(dir)
 end
 walk("")
 
-local peripherals = {}
+-- JSON has no NaN or infinity; NBT floats can hold them.
+local function jsonSafe(value)
+  if type(value) == "number" and (value ~= value or value == math.huge or value == -math.huge) then
+    return tostring(value)
+  elseif type(value) == "table" then
+    local copy = {}
+    for k, v in pairs(value) do copy[k] = jsonSafe(v) end
+    return copy
+  end
+  return value
+end
+
+-- Each slot's item as CC's getItemDetail sees it (list() data past MAX_DETAILED_SLOTS).
+local function inventoryContents(name)
+  local okSize, size = pcall(peripheral.call, name, "size")
+  local okList, list = pcall(peripheral.call, name, "list")
+  if not okList then return { error = tostring(list) } end
+  local slots = {}
+  for slot in pairs(list or {}) do slots[#slots + 1] = slot end
+  table.sort(slots)
+  local items, fetches = {}, {}
+  for i, slot in ipairs(slots) do
+    items[i] = list[slot]
+    items[i].slot = slot
+    if i <= MAX_DETAILED_SLOTS then
+      fetches[#fetches + 1] = function()
+        local ok, detail = pcall(peripheral.call, name, "getItemDetail", slot)
+        if ok and type(detail) == "table" then
+          detail.slot = slot
+          items[i] = detail
+        end
+      end
+    end
+  end
+  if #fetches > 0 then parallel.waitForAll(table.unpack(fetches)) end
+  return { size = okSize and size or nil, items = items, detailed = math.min(#slots, MAX_DETAILED_SLOTS) }
+end
+
+-- What an Advanced Peripherals Block Reader sees: the block it faces and its full NBT.
+local function blockReaderContents(name)
+  local okName, block = pcall(peripheral.call, name, "getBlockName")
+  local okData, data = pcall(peripheral.call, name, "getBlockData")
+  return {
+    block = okName and block or nil,
+    data = okData and data or nil,
+    error = not okData and tostring(data) or nil,
+  }
+end
+
+local peripherals, withInside = {}, {}
 for _, name in ipairs(peripheral.getNames()) do
   local entry = { name = name, types = { peripheral.getType(name) }, methods = peripheral.getMethods(name) or {} }
   if peripheral.hasType(name, "monitor") then
     local monitor = peripheral.wrap(name)
     local width, height = monitor.getSize()
     entry.monitor = { width = width, height = height, scale = monitor.getTextScale(), color = monitor.isColour() }
+  end
+  if withContents and peripheral.hasType(name, "inventory") then
+    entry.inventory = jsonSafe(inventoryContents(name))
+    withInside[#withInside + 1] = name
+  end
+  if withContents and peripheral.hasType(name, "blockReader") then
+    entry.blockReader = jsonSafe(blockReaderContents(name))
+    withInside[#withInside + 1] = name
   end
   peripherals[#peripherals + 1] = entry
 end
@@ -92,6 +156,7 @@ for _ in pairs(files) do count = count + 1 end
 local label = os.getComputerLabel()
 local who = ("computer %d%s"):format(os.getComputerID(), label and (' "' .. label .. '"') or "")
 print(("Found %d files (%d KB) and %d peripherals on %s."):format(count, math.ceil(total / 1024), #peripherals, who))
+if #withInside > 0 then print("Including what's inside: " .. table.concat(withInside, ", ")) end
 for _, line in ipairs(skipped) do printError("Skipped " .. line) end
 for mount, drive in pairs(drives) do
   print(("Not included: /%s (%s). Copy files onto the computer to include them."):format(mount, drive))
@@ -106,7 +171,7 @@ if outFile then
 end
 
 if #json > MAX_TOTAL then
-  error(("Too big for one paste (%d KB, limit %d KB). Remove large files or use --file."):format(
+  error(("Too big for one paste (%d KB, limit %d KB). Remove large files, or use --no-contents or --file."):format(
     math.ceil(#json / 1024), MAX_TOTAL / 1024), 0)
 end
 if not http then error("HTTP is disabled on this server (http.enabled in the CC: Tweaked config).", 0) end

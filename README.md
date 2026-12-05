@@ -71,9 +71,9 @@ wget run https://raw.githubusercontent.com/Fayorg/cc-scripts/main/export.lua
 ```
 
 It changes nothing on the computer. It uploads its files (except `rom`, floppy disks and
-anything ccpkg installed) plus a list of what's attached, such as monitor sizes and
-peripheral types and methods, as an unlisted paste that is deleted after a week. Then it
-prints a code. On the Mac:
+anything ccpkg installed) plus a list of what's attached, such as monitor sizes,
+peripheral types and methods, and what's in each inventory, as an unlisted paste that is
+deleted after a week. Then it prints a code. On the Mac:
 
 ```sh
 node tools/import.mjs <code> [more codes...]
@@ -81,6 +81,11 @@ node tools/import.mjs <code> [more codes...]
 
 Each computer lands in `imports/<id>-<label>/` (git-ignored) with its `files/`, a
 `computer.json`, and a draft emulator `scenario.lua` with the monitors already sized.
+
+CC only shows an item's NBT as a hash, so data such as the stats of bees in Productive
+Bees cages isn't in the inventory listing. To include it, attach an Advanced Peripherals
+**Block Reader** whose front touches the container. It places facing you, like a
+furnace. The export then carries the full NBT of the block it faces, items included.
 
 ### Adding a package
 

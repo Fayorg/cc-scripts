@@ -63,11 +63,28 @@ function draftScenario(data) {
   return lines.join("\n");
 }
 
+// One-line summaries of what export.lua found inside peripherals (full data is in computer.json).
+function describeInventory(inv) {
+  if (inv.error) return `contents unreadable: ${inv.error}`;
+  const items = asList(inv.items);
+  const total = items.reduce((sum, item) => sum + (item.count || 0), 0);
+  const names = [...new Set(items.map((item) => item.displayName || item.name))];
+  const shown = names.slice(0, 4).join(", ") + (names.length > 4 ? `, +${names.length - 4} more` : "");
+  return `${items.length} stacks (${total} items) in ${inv.size ?? "?"} slots${shown ? `: ${shown}` : ""}`;
+}
+
+function describeBlockReader(reader) {
+  if (reader.error) return `block reader failed: ${reader.error}`;
+  if (!reader.data) return `faces ${reader.block ?? "nothing"} (no block entity data)`;
+  return `faces ${reader.block}, ${Math.ceil(JSON.stringify(reader.data).length / 1024)} KB of NBT in computer.json`;
+}
+
 async function importOne(source) {
   const data = JSON.parse(await readExport(source));
   if (data.format !== "cc-scripts-export/1") throw new Error(`${source}: not an export from export.lua`);
   const dir = path.join(IMPORTS, slug(`${data.id}${data.label ? "-" + data.label : ""}`));
   fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
 
   const files = Object.entries(data.files && typeof data.files === "object" ? data.files : {});
   for (const [file, contents] of files) {
@@ -86,6 +103,8 @@ async function importOne(source) {
   for (const p of asList(data.peripherals)) {
     const extra = p.monitor ? ` ${p.monitor.width}x${p.monitor.height} @${p.monitor.scale} ≈ ${monitorBlocks(p.monitor).join("x")} blocks` : "";
     console.log(`    ${p.name}: ${asList(p.types).join(", ")}${extra}`);
+    if (p.inventory) console.log(`      ${describeInventory(p.inventory)}`);
+    if (p.blockReader) console.log(`      ${describeBlockReader(p.blockReader)}`);
   }
   for (const s of asList(data.skipped)) console.log(`    skipped in-game: ${s}`);
 }
