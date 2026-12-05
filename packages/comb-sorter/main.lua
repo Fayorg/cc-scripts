@@ -9,6 +9,8 @@
   types that arrived most recently. Tap CONFIG on it to choose, per type,
   whether it gets centrifuged, or tap x to take a type off the list (it comes
   back if that comb arrives again). New types are centrifuged until you change them.
+  Tap STATS (or a comb) for totals: combs centrifuged, items out, combs sent
+  direct, and the loot per comb. RESET there starts the totals again.
 
   Needs:  an input and an output inventory, a Productive Bees centrifuge and an
           Advanced Monitor (1x2 blocks or bigger), all next to the computer or on
@@ -47,6 +49,13 @@ settings.define(COMBS_SETTING, {
   description = "Comb types seen and whether each is centrifuged. Change it from the monitor's CONFIG menu.",
 })
 
+-- Totals since the last reset, shown on the STATS page.
+local STATS_SETTING = "comb-sorter.stats"
+settings.define(STATS_SETTING, {
+  default = {}, type = "table",
+  description = "Totals for the monitor's STATS page. RESET there clears them.",
+})
+
 local MAX_SHOWN = 5     -- comb types on the monitor
 local RATE_WINDOW = 3600 -- rates count the combs that arrived in the last hour...
 local MIN_SPAN = 60      -- ...or since the start, but at least a minute
@@ -74,20 +83,34 @@ for _, key in ipairs(type(saved.shown) == "table" and saved.shown or {}) do
   if types[key] and #shown < MAX_SHOWN then shown[#shown + 1] = key end
 end
 
+local savedStats = settings.get(STATS_SETTING)
+local function tableOr(value) return type(value) == "table" and value or {} end
+local stats = {
+  since = tonumber(savedStats.since) or now(),
+  combs = tableOr(savedStats.combs),   -- comb key -> { centrifuged, direct, loot = { item key -> count } }
+  loot = tableOr(savedStats.loot),     -- item key -> count out of the centrifuge, all comb types
+  labels = tableOr(savedStats.labels), -- item key -> name to show
+}
+
 local startTime = now()
 local arrivals = {}     -- key -> list of { t, count } from the last RATE_WINDOW
 local previous = nil    -- key -> how many should be left in the input after the last moves
 local waitingSince = {} -- key -> since when it waits for the centrifuge (fair turns)
 local lastTurn = {}     -- key -> when it last went into the centrifuge
 local refused = {}      -- key -> true when the centrifuge would not take it
+local lastInside = nil  -- key -> combs in the centrifuge after the last moves
+local feeding = nil     -- comb type the centrifuge works on: what comes out counts for it
 local status = { problems = {}, waiting = 0 }
 local view, lastTouch = "main", 0
 local confirmRemove = nil -- comb type whose x was just tapped in the CONFIG menu
+local confirmReset = false -- RESET was just tapped on the STATS page
+local statsKey = nil      -- comb type on the STATS page, nil for all of them
 local lastSave, unsaved = now(), false
 
 local function save(force)
   if not force and not (unsaved and now() - lastSave >= SAVE_EVERY) then return end
   settings.set(COMBS_SETTING, { shown = shown, types = types })
+  settings.set(STATS_SETTING, stats)
   settings.save()
   lastSave, unsaved = now(), false
 end
@@ -177,6 +200,83 @@ local function formatRate(r)
 end
 
 -------------------------------------------------------------------------------
+-- Totals
+-------------------------------------------------------------------------------
+
+local function combStats(key)
+  local c = stats.combs[key]
+  if not c then
+    c = { centrifuged = 0, direct = 0, loot = {} }
+    stats.combs[key] = c
+  end
+  return c
+end
+
+local function tally(key, field, n)
+  local c = combStats(key)
+  c[field] = (c[field] or 0) + n
+  unsaved = true
+end
+
+-- Only one comb type is in the centrifuge at a time, so what comes out is its loot.
+local function countLoot(item, n)
+  stats.loot[item] = (stats.loot[item] or 0) + n
+  if feeding then
+    local loot = combStats(feeding).loot
+    loot[item] = (loot[item] or 0) + n
+  end
+  unsaved = true
+end
+
+local function resetStats()
+  stats = { since = now(), combs = {}, loot = {}, labels = stats.labels }
+  log("Totals reset")
+  save(true)
+end
+
+-- Totals for one comb type, or for all of them when key is nil. Loot is sorted, most first.
+local function totalsFor(key)
+  local result = { centrifuged = 0, direct = 0, out = 0, loot = {} }
+  for k, c in pairs(stats.combs) do
+    if not key or k == key then
+      result.centrifuged = result.centrifuged + (c.centrifuged or 0)
+      result.direct = result.direct + (c.direct or 0)
+    end
+  end
+  local loot = stats.loot
+  if key then loot = stats.combs[key] and stats.combs[key].loot or {} end
+  for item, n in pairs(loot) do
+    result.loot[#result.loot + 1] = { item = item, count = n }
+    result.out = result.out + n
+  end
+  table.sort(result.loot, function(a, b)
+    if a.count ~= b.count then return a.count > b.count end
+    return a.item < b.item
+  end)
+  return result
+end
+
+-- At most 4 characters, to fit next to the labels on a narrow monitor.
+local function formatCount(n)
+  if n < 10000 then return tostring(n) end
+  if n < 1e6 then return math.floor(n / 1000) .. "k" end
+  return ui.short(n)
+end
+
+local function formatPercent(p)
+  if p < 10 then return ("%.1f%%"):format(p) end
+  return ("%d%%"):format(math.floor(p + 0.5))
+end
+
+local function formatDuration(seconds)
+  local m = math.floor(seconds / 60)
+  if m < 60 then return m .. "m" end
+  local h = math.floor(m / 60)
+  if h < 24 then return ("%dh %dm"):format(h, m % 60) end
+  return ("%dd %dh"):format(math.floor(h / 24), h % 24)
+end
+
+-------------------------------------------------------------------------------
 -- Peripherals
 -------------------------------------------------------------------------------
 
@@ -217,11 +317,11 @@ local function cycle()
   local t = now()
   local input, output = CONFIG.input, CONFIG.output
   if not peripheral.isPresent(input) then
-    status.problems, previous = { "Input missing" }, nil
+    status.problems, previous, lastInside = { "Input missing" }, nil, nil
     return
   end
   if not peripheral.isPresent(output) then
-    status.problems, previous = { "Output missing" }, nil
+    status.problems, previous, lastInside = { "Output missing" }, nil, nil
     return
   end
   local centrifuge = findCentrifuge()
@@ -230,17 +330,44 @@ local function cycle()
   -- What the centrifuge made goes to the output. Comb types set to "centrifuge"
   -- are its input, so those stay.
   local inside, insideCount = {}, 0
+  local combsIn, stuck = {}, false -- combsIn: comb key -> count in the centrifuge, any route
   if centrifuge then
-    local made = 0
-    for slot, item in pairs(peripheral.call(centrifuge, "list")) do
+    local list = peripheral.call(centrifuge, "list")
+    for _, item in pairs(list) do
       local key = keyOf(item)
+      if types[key] then combsIn[key] = (combsIn[key] or 0) + item.count end
       if types[key] and types[key].centrifuge then
         if not inside[key] then insideCount = insideCount + 1 end
         inside[key] = true
-      else
+      end
+    end
+    -- Combs that left the centrifuge's input since last time were centrifuged.
+    -- At the first look nothing is counted, not even what it made before.
+    local counting = lastInside ~= nil
+    for key, before in pairs(lastInside or {}) do
+      local done = before - (combsIn[key] or 0)
+      if done > 0 then tally(key, "centrifuged", done) end
+    end
+    if insideCount == 1 then feeding = next(inside) end
+
+    local made = 0
+    for slot, item in pairs(list) do
+      local key = keyOf(item)
+      if not inside[key] then
+        if not types[key] and not stats.labels[key] then
+          local ok, detail = pcall(peripheral.call, centrifuge, "getItemDetail", slot)
+          stats.labels[key] = ok and detail and detail.displayName or item.name:match(":(.+)$") or item.name
+        end
         local moved = peripheral.call(centrifuge, "pushItems", output, slot)
         made = made + moved
-        if moved < item.count then full = true end
+        if moved > 0 and types[key] then
+          -- A comb switched to "direct" while it was in the centrifuge.
+          combsIn[key] = combsIn[key] - moved
+          tally(key, "direct", moved)
+        elseif moved > 0 and counting then
+          countLoot(key, moved)
+        end
+        if moved < item.count then full, stuck = true, true end
       end
     end
     if made > 0 then moves[#moves + 1] = made .. " from centrifuge" end
@@ -296,8 +423,10 @@ local function cycle()
     if ta ~= tb then return ta < tb end
     return a < b
   end)
+  -- A new type only goes in once the last one's loot is out, so the loot is
+  -- counted for the right type.
   local turn
-  if centrifuge and insideCount == 0 then
+  if centrifuge and insideCount == 0 and not stuck then
     turn = waiting[1]
   elseif centrifuge and insideCount == 1 then
     turn = next(inside)
@@ -320,9 +449,17 @@ local function cycle()
       local moved = peripheral.call(input, "pushItems", target, slot)
       remaining[key] = remaining[key] - moved
       sent[key] = (sent[key] or 0) + moved
-      if target == output and moved < item.count then full = true end
+      if target == output then
+        if moved > 0 then tally(key, "direct", moved) end
+        if moved < item.count then full = true end
+      end
     end
   end
+  if turn and (sent[turn] or 0) > 0 then
+    feeding = turn
+    combsIn[turn] = (combsIn[turn] or 0) + sent[turn]
+  end
+  lastInside = centrifuge and combsIn or nil
   for key, count in pairs(sent) do
     if count > 0 then
       table.insert(moves, 1, ("%d %s > %s"):format(count, types[key].label, types[key].centrifuge and "centrifuge" or "output"))
@@ -410,6 +547,14 @@ local function button(x1, y1, x2, y2, label, fg, bg, action)
   hits[#hits + 1] = { x1 = x1, y1 = y1, x2 = x2, y2 = y2, action = action }
 end
 
+-- Two 3-row buttons side by side; each is { label, fg, bg, action }.
+local function buttonPair(top, left, right)
+  local bw = math.min(math.floor((monW - 3) / 2), 12)
+  local x = math.floor((monW - 2 * bw - 1) / 2) + 1
+  button(x, top, x + bw - 1, top + 2, table.unpack(left))
+  button(x + bw + 1, top, x + 2 * bw, top + 2, table.unpack(right))
+end
+
 local function title(text)
   ui.fill(buffer, 1, 1, monW, 1, COLOURS.titleBg)
   ui.center(buffer, 1, ui.fit(text, monW), COLOURS.titleText, COLOURS.titleBg)
@@ -437,17 +582,21 @@ local function drawMain()
   end
   for _, key in ipairs(shown) do
     local rate = formatRate(ratePerHour(key, t))
+    local rows = narrow and 2 or 1
     if narrow then
       ui.fill(buffer, 1, y, 1, 2, routeColour(key))
       ui.text(buffer, 3, y, ui.fit(types[key].label, w - 2), COLOURS.text, COLOURS.bg)
       ui.text(buffer, w - #rate + 1, y + 1, rate, COLOURS.rate, COLOURS.bg)
-      y = y + 2
     else
       ui.fill(buffer, 1, y, 2, 1, routeColour(key))
       ui.text(buffer, 4, y, ui.fit(types[key].label, w - #rate - 5), COLOURS.text, COLOURS.bg)
       ui.text(buffer, w - #rate, y, rate, COLOURS.rate, COLOURS.bg)
-      y = y + 1
     end
+    -- Tapping a comb opens its totals.
+    hits[#hits + 1] = { x1 = 1, y1 = y, x2 = w, y2 = y + rows - 1, action = function()
+      view, statsKey = "stats", key
+    end }
+    y = y + rows
   end
 
   -- Bottom: legend, centrifuge status, problems and the CONFIG button.
@@ -479,11 +628,63 @@ local function drawMain()
     y = y + 1
   end
 
-  local bw = narrow and w - 2 or math.min(w - 2, 14)
-  local bx = math.floor((w - bw) / 2) + 1
-  button(bx, buttonTop, bx + bw - 1, buttonTop + 2, "CONFIG", COLOURS.buttonText, COLOURS.buttonBg, function()
-    view = "menu"
-  end)
+  buttonPair(buttonTop,
+    { "STATS", COLOURS.buttonText, COLOURS.buttonBg, function() view, statsKey = "stats", nil end },
+    { "CONFIG", COLOURS.buttonText, COLOURS.buttonBg, function() view = "menu" end })
+end
+
+-- Totals for all combs or one type: < and > step through them.
+local function drawStats()
+  local w, h = monW, monH
+  local narrow = w < 26
+  local choices, index = { false }, 1
+  for _, key in ipairs(shown) do
+    choices[#choices + 1] = key
+    if key == statsKey then index = #choices end
+  end
+  if index == 1 then statsKey = nil end -- taken off the list meanwhile
+  local function step(by)
+    return function() statsKey = choices[(index - 1 + by) % #choices + 1] or nil end
+  end
+
+  title("Totals")
+  button(1, 2, 3, 4, "<", COLOURS.buttonText, COLOURS.buttonBg, step(-1))
+  button(w - 2, 2, w, 4, ">", COLOURS.buttonText, COLOURS.buttonBg, step(1))
+  hits[#hits + 1] = { x1 = 4, y1 = 2, x2 = w - 3, y2 = 4, action = step(1) }
+  local name = statsKey and types[statsKey].label or "All combs"
+  ui.center(buffer, 3, ui.fit(name, w - 6), statsKey and routeColour(statsKey) or COLOURS.text, COLOURS.bg)
+
+  local total = totalsFor(statsKey)
+  row(6, "Combs in", formatCount(total.centrifuged))
+  row(7, "Loot out", formatCount(total.out))
+  row(8, "Direct", formatCount(total.direct))
+  row(9, "Since", formatDuration(now() - stats.since), COLOURS.dim)
+
+  -- Loot per comb centrifuged: 50% = one in two combs, 200% = two per comb.
+  local buttonTop = h >= 24 and h - 3 or h - 2
+  local y, last = 11, buttonTop - 2
+  ui.text(buffer, 2, y, ui.fit("Loot per comb", w - 2), COLOURS.rate, COLOURS.bg)
+  y = y + 1
+  if #total.loot == 0 then
+    ui.text(buffer, 2, y, ui.fit("None yet", w - 2), COLOURS.faint, COLOURS.bg)
+  end
+  for i, entry in ipairs(total.loot) do
+    if y > last then break end
+    if y == last and i < #total.loot then
+      ui.text(buffer, 2, y, ui.fit(("+%d more"):format(#total.loot - i + 1), w - 2), COLOURS.faint, COLOURS.bg)
+      break
+    end
+    local pct = total.centrifuged > 0 and formatPercent(entry.count / total.centrifuged * 100) or "-"
+    local value = narrow and pct or ("%5s %6s"):format(formatCount(entry.count), pct)
+    ui.text(buffer, 2, y, ui.fit(stats.labels[entry.item] or entry.item, w - #value - 3), COLOURS.text, COLOURS.bg)
+    ui.text(buffer, w - #value, y, value, COLOURS.rate, COLOURS.bg)
+    y = y + 1
+  end
+
+  -- RESET asks first: it turns into a red "Reset?" button, any other tap cancels.
+  local reset = { "RESET", COLOURS.buttonText, COLOURS.buttonBg, function() confirmReset = true end }
+  if confirmReset then reset = { "Reset?", colours.white, COLOURS.problem, resetStats } end
+  buttonPair(buttonTop, reset, { "BACK", COLOURS.doneText, COLOURS.doneBg, function() view = "main" end })
 end
 
 local function toggle(key)
@@ -549,13 +750,14 @@ local function draw()
   buffer.setVisible(false)
   buffer.setBackgroundColour(COLOURS.bg)
   buffer.clear()
-  if view == "menu" then drawMenu() else drawMain() end
+  if view == "menu" then drawMenu() elseif view == "stats" then drawStats() else drawMain() end
   buffer.setVisible(true)
 end
 
 local function onTouch(x, y)
   lastTouch = now()
-  confirmRemove = nil -- the "Remove?" button only lasts until the next tap
+  -- The "Remove?" and "Reset?" buttons only last until the next tap.
+  confirmRemove, confirmReset = nil, false
   for _, hit in ipairs(hits) do
     if x >= hit.x1 and x <= hit.x2 and y >= hit.y1 and y <= hit.y2 then
       hit.action()
@@ -644,6 +846,7 @@ local function header()
   print("Monitor:    " .. (mon and ("%s (%dx%d)"):format(monName, monW, monH) or "none found"))
   term.setTextColour(colours.lightGrey)
   print("Tap CONFIG on the monitor to choose what gets centrifuged.")
+  print("Tap STATS (or a comb) for totals and loot per comb.")
   print("Run `comb-sorter setup` to pick the barrels again.")
   print("Hold Ctrl+T to stop.")
   print()
@@ -656,7 +859,7 @@ local function worker()
     local ok, err = pcall(cycle)
     if not ok then
       if err == "Terminated" then error(err, 0) end
-      previous = nil -- recount from scratch next time
+      previous, lastInside = nil, nil -- recount from scratch next time
       status.problems = { "Error, see PC" }
       if err ~= lastError then
         term.setTextColour(colours.red)
@@ -664,7 +867,9 @@ local function worker()
       end
     end
     lastError = not ok and err or nil
-    if view == "menu" and now() - lastTouch > MENU_TIMEOUT then view, confirmRemove = "main", nil end
+    if view ~= "main" and now() - lastTouch > MENU_TIMEOUT then
+      view, confirmRemove, confirmReset = "main", nil, false
+    end
     draw()
     sleep(INTERVAL)
   end

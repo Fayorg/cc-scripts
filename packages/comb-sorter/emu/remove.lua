@@ -3,7 +3,7 @@
 local scenario = EMU.load("default")
 scenario.duration = 7
 scenario.events = {
-  { at = 4.5, "monitor_touch", "monitor_1", 8, 22 },
+  { at = 4.5, "monitor_touch", "monitor_1", 11, 22 },
   { at = 5, "monitor_touch", "monitor_1", 14, 6 },
   { at = 5.5, "monitor_touch", "monitor_1", 8, 7 },
   { at = 6, "monitor_touch", "monitor_1", 8, 22 },

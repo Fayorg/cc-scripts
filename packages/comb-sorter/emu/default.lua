@@ -9,17 +9,24 @@ local INPUT, OUTPUT = "minecraft:barrel_1", "minecraft:barrel_2"
 local CENTRIFUGE = "productivebees:powered_centrifuge_0"
 
 -- Most Productive Bees combs are one item told apart by NBT; `nbt` is the hash CC shows.
-local function comb(kind, hash)
-  return { name = "productivebees:configurable_honeycomb", nbt = hash, displayName = kind .. " Honeycomb", material = "minecraft:" .. kind:lower() }
+-- Each comb gives one wax, and its material `chance` of the time (1 = every comb).
+local function comb(kind, hash, chance)
+  return {
+    name = "productivebees:configurable_honeycomb", nbt = hash, displayName = kind .. " Honeycomb",
+    material = { name = "minecraft:" .. kind:lower(), displayName = kind }, chance = chance,
+  }
 end
 local COMBS = {
-  diamond  = comb("Diamond", "6c1f0e9b2a7d4c1e8f3a5b7c9d0e1f2a"),
-  iron     = comb("Iron", "1a2b3c4d5e6f708192a3b4c5d6e7f809"),
-  gold     = comb("Gold", "9f8e7d6c5b4a39281706f5e4d3c2b1a0"),
-  emerald  = comb("Emerald", "0a1b2c3d4e5f60718293a4b5c6d7e8f9"),
-  redstone = comb("Redstone", "f0e1d2c3b4a5968778695a4b3c2d1e0f"),
-  lapis    = comb("Lapis", "aa11bb22cc33dd44ee55ff6677889900"),
-  honey    = { name = "minecraft:honeycomb", displayName = "Honeycomb", material = "minecraft:honey_bottle" },
+  diamond  = comb("Diamond", "6c1f0e9b2a7d4c1e8f3a5b7c9d0e1f2a", 0.25),
+  iron     = comb("Iron", "1a2b3c4d5e6f708192a3b4c5d6e7f809", 0.5),
+  gold     = comb("Gold", "9f8e7d6c5b4a39281706f5e4d3c2b1a0", 0.5),
+  emerald  = comb("Emerald", "0a1b2c3d4e5f60718293a4b5c6d7e8f9", 0.25),
+  redstone = comb("Redstone", "f0e1d2c3b4a5968778695a4b3c2d1e0f", 1),
+  lapis    = comb("Lapis", "aa11bb22cc33dd44ee55ff6677889900", 1),
+  honey    = {
+    name = "minecraft:honeycomb", displayName = "Honeycomb",
+    material = { name = "minecraft:honey_bottle", displayName = "Honey Bottle" }, chance = 1,
+  },
 }
 local WAX = { name = "productivebees:wax", displayName = "Wax" }
 
@@ -73,7 +80,7 @@ local function insert(inv, item, count, first, last)
   return moved
 end
 
-local start, nextArrival, lastProcessed
+local start, nextArrival, lastProcessed, done
 
 -- Moves the clock forward: arrivals in the input, combs processed in the centrifuge.
 local function tick()
@@ -93,7 +100,10 @@ local function tick()
       if same(c, stack) then kind = c end
     end
     insert(centrifuge, WAX, 1, 2)
-    insert(centrifuge, { name = kind.material, displayName = kind.material }, 1, 2)
+    done[kind] = (done[kind] or 0) + 1 -- the material drops on a fixed pattern, not at random
+    if math.floor(done[kind] * kind.chance) > math.floor((done[kind] - 1) * kind.chance) then
+      insert(centrifuge, kind.material, 1, 2)
+    end
     centrifuge.honey = math.min(centrifuge.honey + 100, 8000)
     stack.count = stack.count - 1
     if stack.count == 0 then centrifuge.slots[1] = nil end
@@ -147,7 +157,7 @@ local function isComb(item)
 end
 
 function scenario.setup()
-  start, nextArrival, lastProcessed = os.clock(), 1, nil
+  start, nextArrival, lastProcessed, done = os.clock(), 1, nil, {}
   world[INPUT] = { size = 27, slots = {} }
   world[OUTPUT] = { size = 27, slots = {} }
   -- Slot 1 is the comb input, 2-10 the outputs.
